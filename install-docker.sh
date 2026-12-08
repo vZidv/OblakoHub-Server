@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Само-санитайзер: если файл пришёл с CRLF/BOM (Windows-кэш, PowerShell и т.п.),
+# вычищаем CR/BOM и перезапускаем исправленную копию.
+if [[ -f "${BASH_SOURCE[0]}" && -z "${_INSTALL_SANITIZED:-}" ]] && LC_ALL=C grep -c "$(printf '\r')" -- "${BASH_SOURCE[0]}" >/dev/null 2>&1; then
+  _INSTALL_SANITIZED=1
+  _self_fixed="$(mktemp "${TMPDIR:-/tmp}/$(basename -- "${BASH_SOURCE[0]}").XXXXXX")"
+  LC_ALL=C tr -d '\r' <"${BASH_SOURCE[0]}" | sed '1s/^...//' >"$_self_fixed"
+  chmod +x -- "$_self_fixed"
+  exec bash -- "$_self_fixed" "$@"
+fi
 set -euo pipefail
 
 if (( EUID != 0 )); then
