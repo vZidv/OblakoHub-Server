@@ -5,6 +5,10 @@ using System.Text.Json;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = null);
+builder.Services.AddSingleton<TransferRelay>();
+builder.Services.AddHttpClient(TransferRelay.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+    .RemoveAllLoggers();
 var app = builder.Build();
 var data = Path.GetFullPath(builder.Configuration["OBLAKO_DATA"] ?? "data");
 var files = Directory.CreateDirectory(Path.Combine(data, "files")).FullName;
@@ -83,6 +87,21 @@ api.AddEndpointFilter(async (context, next) =>
         return Results.Conflict(new { error = "Операция с хранилищем не выполнена." });
     }
 });
+
+api.MapPost("/relay", (RelayRequest request, TransferRelay relay) =>
+{
+    if (!TransferRelay.IsValid(request))
+        return Results.BadRequest(new { error = "Сервер принимает только ссылки Яндекс Диска и сессии Google Drive." });
+
+    var id = relay.Start(request);
+    return id is Guid started
+        ? Results.Accepted(value: new { id = started })
+        : Results.Conflict(new { error = "Сервер уже копирует файл. Попробуйте позже." });
+});
+api.MapGet("/relay/{id:guid}", (Guid id, TransferRelay relay) =>
+    relay.GetStatus(id) is { } status ? Results.Ok(status) : Results.NotFound());
+api.MapDelete("/relay/{id:guid}", (Guid id, TransferRelay relay) =>
+    relay.Cancel(id) ? Results.NoContent() : Results.NotFound());
 
 api.MapGet("/quota", async (CancellationToken ct) =>
 {
@@ -375,3 +394,4 @@ record StoredCredentials(string TokenHash, long? QuotaBytes);
 record StorageUsage(long DiskBytes, long AvailableBytes, long UsedBytes, long? QuotaBytes);
 record MoveRequest(string From, string To);
 
+public partial class Program { }
