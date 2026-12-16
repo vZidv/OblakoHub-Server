@@ -112,7 +112,13 @@ public sealed class TransferRelayTests
     [InlineData("yandex", null)]
     [InlineData("google", null)]
     [InlineData("mail", null)]
-    public async Task RelayCopiesBetweenTheOwnCloudAndExternalProviders(string target, long? quota)
+    [InlineData("local", null, "mail")]
+    [InlineData("yandex", null, "mail")]
+    [InlineData("google", null, "mail")]
+    [InlineData("local", null, "google")]
+    [InlineData("yandex", null, "google")]
+    [InlineData("mail", null, "google")]
+    public async Task RelayCopiesBetweenProviders(string target, long? quota, string? sourceProvider = null)
     {
         const string endpoint = "/api/v1/files/relay";
         const string token = "relay-test";
@@ -129,7 +135,7 @@ public sealed class TransferRelayTests
             await File.WriteAllTextAsync(Path.Combine(directory.FullName, "credentials.json"),
                 JsonSerializer.Serialize(new { TokenHash = hash, QuotaBytes = quota }));
             var files = Directory.CreateDirectory(Path.Combine(directory.FullName, "files"));
-            if (target != "local")
+            if (target != "local" && sourceProvider is null)
                 await File.WriteAllBytesAsync(Path.Combine(files.FullName, "source.txt"), bytes);
 
             await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
@@ -138,11 +144,27 @@ public sealed class TransferRelayTests
                 builder.ConfigureServices(services => services.AddHttpClient("provider-transfer")
                     .ConfigurePrimaryHttpMessageHandler(() => new Endpoint(async (request, ct) =>
                     {
-                        if (target == "local")
+                        if (request.Method == HttpMethod.Get)
                         {
                             Assert.Equal(HttpMethod.Get, request.Method);
-                            Assert.Equal(download, request.RequestUri!.AbsoluteUri);
-                            Assert.Null(request.Headers.Authorization);
+                            var expectedSource = sourceProvider switch
+                            {
+                                "mail" => "https://webdav.cloud.mail.ru/Folder%20One/source.txt",
+                                "google" => "https://www.googleapis.com/drive/v3/files/google-file?alt=media",
+                                _ => download
+                            };
+                            Assert.Equal(expectedSource, request.RequestUri!.AbsoluteUri);
+                            Assert.Equal(sourceProvider switch
+                            {
+                                "mail" => "Basic",
+                                "google" => "Bearer",
+                                _ => null
+                            }, request.Headers.Authorization?.Scheme);
+                            if (sourceProvider == "google")
+                                Assert.Equal("google-token", request.Headers.Authorization!.Parameter);
+                            if (sourceProvider == "mail")
+                                Assert.Equal("mail@example.test:test-password",
+                                    Encoding.UTF8.GetString(Convert.FromBase64String(request.Headers.Authorization!.Parameter!)));
                             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
                         }
 
@@ -175,8 +197,10 @@ public sealed class TransferRelayTests
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
             var job = new
             {
-                source = target == "local" ? download : null,
-                localSource = target == "local" ? null : "source.txt",
+                source = target == "local" && sourceProvider is null ? download : null,
+                localSource = target != "local" && sourceProvider is null ? "source.txt" : null,
+                mailSource = sourceProvider == "mail" ? new { email = "mail@example.test", password = "test-password", path = "Folder One/source.txt" } : null,
+                googleSource = sourceProvider == "google" ? new { fileId = "google-file", accessToken = "google-token" } : null,
                 localDestination = target == "local" ? "destination.txt" : null,
                 destination = target == "google" ? google : target == "yandex" ? yandex : null,
                 mail = target == "mail" ? new { email = "mail@example.test", password = "test-password", path = "Folder One/report.txt" } : null,
@@ -200,7 +224,7 @@ public sealed class TransferRelayTests
             if (target != "local")
             {
                 Assert.Equal(bytes, sent);
-                Assert.True(File.Exists(Path.Combine(files.FullName, "source.txt")));
+                Assert.Equal(sourceProvider is null, File.Exists(Path.Combine(files.FullName, "source.txt")));
             }
             else if (quota is null)
                 Assert.Equal(bytes, await File.ReadAllBytesAsync(Path.Combine(files.FullName, "destination.txt")));

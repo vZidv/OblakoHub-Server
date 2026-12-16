@@ -2,8 +2,9 @@ using System.Net.Http.Headers;
 using Microsoft.AspNetCore.WebUtilities;
 
 internal sealed record RelayRequest(Uri? Source, Uri? Destination, long Size,
-    string? LocalSource = null, string? LocalDestination = null, MailUpload? Mail = null);
+    string? LocalSource = null, string? LocalDestination = null, MailUpload? Mail = null, MailUpload? MailSource = null, GoogleDownload? GoogleSource = null);
 internal sealed record MailUpload(string Email, string Password, string Path);
+internal sealed record GoogleDownload(string FileId, string AccessToken);
 internal sealed class RelayTransferException(string message) : IOException(message);
 internal sealed record RelayStatus(Guid Id, string State, string? Error);
 
@@ -13,13 +14,42 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Job> _jobs = new();
 
-    internal static bool IsValid(RelayRequest request) =>
-        request.Size >= 0 && (request.LocalSource is null
-            ? IsYandexDownload(request.Source) && request.Mail is null &&
-                (request.LocalDestination is null ? IsGoogleUpload(request.Destination) : request.Destination is null)
-            : request.Source is null && request.LocalDestination is null &&
+    internal static bool IsValid(RelayRequest request)
+    {
+        if (request.Size < 0)
+            return false;
+
+        var remoteSources = (request.Source is null ? 0 : 1) +
+            (request.MailSource is null ? 0 : 1) + (request.GoogleSource is null ? 0 : 1);
+        if (request.LocalSource is not null)
+            return remoteSources == 0 && request.LocalDestination is null &&
                 (request.Mail is null ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination)
-                    : request.Destination is null && IsMailUpload(request.Mail)));
+                    : request.Destination is null && IsMailUpload(request.Mail));
+
+        if (remoteSources != 1)
+            return false;
+
+        if (request.Source is not null)
+            return IsYandexDownload(request.Source) && request.Mail is null &&
+                (request.LocalDestination is null ? IsGoogleUpload(request.Destination) : request.Destination is null);
+
+        if (request.MailSource is not null && !IsMailUpload(request.MailSource) ||
+            request.GoogleSource is not null && !IsGoogleDownload(request.GoogleSource))
+            return false;
+
+        if (request.LocalDestination is not null)
+            return request.Destination is null && request.Mail is null;
+
+        if (request.Mail is not null)
+            return request.GoogleSource is not null && request.Destination is null && IsMailUpload(request.Mail);
+
+        return IsYandexUpload(request.Destination) ||
+            (request.MailSource is not null && IsGoogleUpload(request.Destination));
+    }
+
+    private static bool IsGoogleDownload(GoogleDownload source) =>
+        !string.IsNullOrEmpty(source.FileId) && source.FileId.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') &&
+        !string.IsNullOrEmpty(source.AccessToken) && source.AccessToken.All(c => c > ' ' && c < 127);
 
     private static bool IsYandexUpload(Uri? uri) =>
         IsHttps(uri) && uri!.Host.StartsWith("uploader", StringComparison.OrdinalIgnoreCase) &&
@@ -100,7 +130,13 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
     {
         var state = "failed";
         string? error = null;
-        var provider = request.LocalSource is null ? "Яндекс Диск" : "Собственное облако";
+        var provider = request switch
+        {
+            { MailSource: not null } => "Облако Mail",
+            { GoogleSource: not null } => "Google Drive",
+            { LocalSource: not null } => "Собственное облако",
+            _ => "Яндекс Диск"
+        };
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
             job.Cancellation.Token, lifetime.ApplicationStopping);
         cancellation.CancelAfter(TimeSpan.FromHours(2));
@@ -109,10 +145,10 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
         try
         {
             using var client = clients.CreateClient(HttpClientName);
-            using var source = request.Source is { } sourceUri ? await OpenSourceAsync(client, sourceUri, token) : null;
+            using var source = await OpenRelaySourceAsync(client, request, token);
             if (source is { IsSuccessStatusCode: false })
             {
-                error = $"Яндекс Диск отклонил скачивание (HTTP {(int)source.StatusCode}).";
+                error = $"{provider} отклонил скачивание (HTTP {(int)source.StatusCode}).";
                 return;
             }
 
@@ -133,8 +169,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             var google = IsGoogleUpload(request.Destination);
             var mail = request.Mail;
             provider = google ? "Google Drive" : mail is null ? "Яндекс Диск" : "Облако Mail";
-            var uri = mail is null ? request.Destination! : new Uri(
-                "https://webdav.cloud.mail.ru/" + string.Join("/", mail.Path.Split('/').Select(Uri.EscapeDataString)));
+            var uri = mail is null ? request.Destination! : MailUri(mail);
             using var upload = new HttpRequestMessage(HttpMethod.Put, uri)
             {
                 Content = new StreamContent(stream)
@@ -143,8 +178,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             upload.Content.Headers.ContentLength = request.Size;
             if (mail is not null)
             {
-                var credentials = System.Text.Encoding.UTF8.GetBytes($"{mail.Email}:{mail.Password}");
-                upload.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(credentials));
+                upload.Headers.Authorization = MailAuthorization(mail);
                 upload.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
             }
             using var response = await client.SendAsync(upload, HttpCompletionOption.ResponseHeadersRead, token);
@@ -204,6 +238,37 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
                 job.Cancellation.Dispose();
             }
         }
+    }
+
+    private static Uri MailUri(MailUpload mail) => new(
+        "https://webdav.cloud.mail.ru/" + string.Join("/", mail.Path.Split('/').Select(Uri.EscapeDataString)));
+
+    private static AuthenticationHeaderValue MailAuthorization(MailUpload mail) => new("Basic",
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{mail.Email}:{mail.Password}")));
+
+    private static async Task<HttpResponseMessage?> OpenRelaySourceAsync(
+        HttpClient client, RelayRequest relay, CancellationToken token)
+    {
+        if (relay.Source is { } yandex)
+            return await OpenSourceAsync(client, yandex, token);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, (Uri?)null);
+        if (relay.MailSource is { } mail)
+        {
+            request.RequestUri = MailUri(mail);
+            request.Headers.Authorization = MailAuthorization(mail);
+        }
+        else if (relay.GoogleSource is { } google)
+        {
+            request.RequestUri = new Uri($"https://www.googleapis.com/drive/v3/files/{google.FileId}?alt=media");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", google.AccessToken);
+        }
+        else
+        {
+            return null;
+        }
+
+        return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
     }
 
     private static async Task<HttpResponseMessage> OpenSourceAsync(HttpClient client, Uri uri, CancellationToken token)
