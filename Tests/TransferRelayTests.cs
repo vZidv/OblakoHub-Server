@@ -118,6 +118,7 @@ public sealed class TransferRelayTests
     [InlineData("local", null, "google")]
     [InlineData("yandex", null, "google")]
     [InlineData("mail", null, "google")]
+    [InlineData("mail", null, "yandex")]
     public async Task RelayCopiesBetweenProviders(string target, long? quota, string? sourceProvider = null)
     {
         const string endpoint = "/api/v1/files/relay";
@@ -197,7 +198,7 @@ public sealed class TransferRelayTests
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
             var job = new
             {
-                source = target == "local" && sourceProvider is null ? download : null,
+                source = sourceProvider == "yandex" || (target == "local" && sourceProvider is null) ? download : null,
                 localSource = target != "local" && sourceProvider is null ? "source.txt" : null,
                 mailSource = sourceProvider == "mail" ? new { email = "mail@example.test", password = "test-password", path = "Folder One/source.txt" } : null,
                 googleSource = sourceProvider == "google" ? new { fileId = "google-file", accessToken = "google-token" } : null,

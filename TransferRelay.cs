@@ -30,8 +30,10 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             return false;
 
         if (request.Source is not null)
-            return IsYandexDownload(request.Source) && request.Mail is null &&
-                (request.LocalDestination is null ? IsGoogleUpload(request.Destination) : request.Destination is null);
+            return IsYandexDownload(request.Source) &&
+                (request.Mail is { } mail
+                    ? request.LocalDestination is null && request.Destination is null && IsMailUpload(mail)
+                    : request.LocalDestination is null ? IsGoogleUpload(request.Destination) : request.Destination is null);
 
         if (request.MailSource is not null && !IsMailUpload(request.MailSource) ||
             request.GoogleSource is not null && !IsGoogleDownload(request.GoogleSource))
