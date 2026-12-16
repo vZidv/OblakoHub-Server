@@ -91,9 +91,9 @@ api.AddEndpointFilter(async (context, next) =>
 api.MapPost("/relay", (RelayRequest request, TransferRelay relay) =>
 {
     if (!TransferRelay.IsValid(request))
-        return Results.BadRequest(new { error = "Сервер принимает только ссылки Яндекс Диска и сессии Google Drive." });
+        return Results.BadRequest(new { error = "Недопустимый маршрут передачи или адрес провайдера." });
 
-    var id = relay.Start(request);
+    var id = relay.Start(request, OpenRelayFile, SaveRelayFileAsync);
     return id is Guid started
         ? Results.Accepted(value: new { id = started })
         : Results.Conflict(new { error = "Сервер уже копирует файл. Попробуйте позже." });
@@ -237,7 +237,28 @@ api.MapGet("/content", (string path) =>
         : Results.NotFound();
 });
 
-api.MapPut("/content", async (string path, HttpRequest request, CancellationToken ct) =>
+api.MapPut("/content", (string path, HttpRequest request, CancellationToken ct) =>
+    SaveContentAsync(path, request.Body, request.ContentLength, null, ct));
+
+FileStream OpenRelayFile(string path) =>
+    new(Resolve(path), FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
+
+async Task SaveRelayFileAsync(string path, Stream source, long length, CancellationToken ct)
+{
+    var result = await SaveContentAsync(path, source, length, length, ct);
+    var message = (result as IStatusCodeHttpResult)?.StatusCode switch
+    {
+        200 => null,
+        404 => "Папка назначения не найдена.",
+        409 => "Файл назначения уже существует.",
+        507 => "Недостаточно места или превышена квота собственного облака.",
+        _ => "Размер полученного файла не совпал с ожидаемым."
+    };
+    if (message is not null)
+        throw new RelayTransferException(message);
+}
+
+async Task<IResult> SaveContentAsync(string path, Stream source, long? contentLength, long? expectedLength, CancellationToken ct)
 {
     await changes.WaitAsync(ct);
     var temporary = Path.Combine(data, Guid.NewGuid().ToString("N") + ".upload");
@@ -258,23 +279,31 @@ api.MapPut("/content", async (string path, HttpRequest request, CancellationToke
             ? "Превышена квота облака."
             : "На диске сервера недостаточно места.";
         IResult InsufficientSpace() => Results.Json(new { error = message }, statusCode: 507);
-        if (request.ContentLength > budget)
+        if (contentLength > budget)
             return InsufficientSpace();
 
+        long received = 0;
         await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
             bufferSize: 65536, useAsync: true))
         {
             var buffer = new byte[65536];
             int read;
-            while ((read = await request.Body.ReadAsync(buffer, ct)) != 0)
+            while ((read = await source.ReadAsync(buffer, ct)) != 0)
             {
                 if (read > budget)
                     return InsufficientSpace();
+                received += read;
+                if (expectedLength is long expected && received > expected)
+                    return Results.BadRequest();
+
                 await stream.WriteAsync(buffer.AsMemory(0, read), ct);
                 budget -= read;
             }
         }
         ct.ThrowIfCancellationRequested();
+        if (expectedLength is long expectedSize && received != expectedSize)
+            return Results.BadRequest();
+
         File.Move(temporary, file);
         return Results.Ok(Describe(file));
     }
@@ -283,7 +312,7 @@ api.MapPut("/content", async (string path, HttpRequest request, CancellationToke
         try { File.Delete(temporary); }
         finally { changes.Release(); }
     }
-});
+}
 
 api.MapPost("/folder", async (string path, CancellationToken ct) =>
 {

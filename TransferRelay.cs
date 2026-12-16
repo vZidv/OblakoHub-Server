@@ -1,7 +1,10 @@
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.WebUtilities;
 
-internal sealed record RelayRequest(Uri? Source, Uri? Destination, long Size);
+internal sealed record RelayRequest(Uri? Source, Uri? Destination, long Size,
+    string? LocalSource = null, string? LocalDestination = null, MailUpload? Mail = null);
+internal sealed record MailUpload(string Email, string Password, string Path);
+internal sealed class RelayTransferException(string message) : IOException(message);
 internal sealed record RelayStatus(Guid Id, string State, string? Error);
 
 internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplicationLifetime lifetime)
@@ -11,7 +14,26 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
     private readonly Dictionary<Guid, Job> _jobs = new();
 
     internal static bool IsValid(RelayRequest request) =>
-        request.Size >= 0 && IsYandexDownload(request.Source) && IsGoogleUpload(request.Destination);
+        request.Size >= 0 && (request.LocalSource is null
+            ? IsYandexDownload(request.Source) && request.Mail is null &&
+                (request.LocalDestination is null ? IsGoogleUpload(request.Destination) : request.Destination is null)
+            : request.Source is null && request.LocalDestination is null &&
+                (request.Mail is null ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination)
+                    : request.Destination is null && IsMailUpload(request.Mail)));
+
+    private static bool IsYandexUpload(Uri? uri) =>
+        IsHttps(uri) && uri!.Host.StartsWith("uploader", StringComparison.OrdinalIgnoreCase) &&
+        (uri.Host.EndsWith(".dst.yandex.net", StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.EndsWith(".dst.yandex.ru", StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.EndsWith(".disk.yandex.net", StringComparison.OrdinalIgnoreCase) ||
+         uri.Host.EndsWith(".disk.yandex.ru", StringComparison.OrdinalIgnoreCase)) &&
+        uri.AbsolutePath.StartsWith("/upload-target/", StringComparison.Ordinal);
+
+    private static bool IsMailUpload(MailUpload mail) =>
+        !string.IsNullOrWhiteSpace(mail.Email) && !mail.Email.Contains(':') &&
+        !string.IsNullOrWhiteSpace(mail.Password) && !string.IsNullOrWhiteSpace(mail.Path) &&
+        mail.Path.Split('/').All(segment => segment.Length > 0 && segment is not ("." or "..") &&
+            segment.IndexOfAny(['\\', '\0']) < 0);
 
     private static bool IsYandexDownload(Uri? source) =>
         IsHttps(source) &&
@@ -30,7 +52,8 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
     private static bool IsHttps(Uri? uri) => uri is { IsAbsoluteUri: true, Port: 443, UserInfo.Length: 0, Fragment.Length: 0 } &&
         uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType == UriHostNameType.Dns;
 
-    internal Guid? Start(RelayRequest request)
+    internal Guid? Start(RelayRequest request, Func<string, FileStream> open,
+        Func<string, Stream, long, CancellationToken, Task> save)
     {
         lock (_gate)
         {
@@ -47,7 +70,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             var idForJob = Guid.NewGuid();
             var job = new Job();
             _jobs.Add(idForJob, job);
-            _ = Task.Run(() => CopyAsync(request, job));
+            _ = Task.Run(() => CopyAsync(request, job, open, save));
             return idForJob;
         }
     }
@@ -72,11 +95,12 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
         }
     }
 
-    private async Task CopyAsync(RelayRequest request, Job job)
+    private async Task CopyAsync(RelayRequest request, Job job, Func<string, FileStream> open,
+        Func<string, Stream, long, CancellationToken, Task> save)
     {
         var state = "failed";
         string? error = null;
-        var provider = "Яндекс Диск";
+        var provider = request.LocalSource is null ? "Яндекс Диск" : "Собственное облако";
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
             job.Cancellation.Token, lifetime.ApplicationStopping);
         cancellation.CancelAfter(TimeSpan.FromHours(2));
@@ -85,38 +109,55 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
         try
         {
             using var client = clients.CreateClient(HttpClientName);
-            using var source = await OpenSourceAsync(client, request.Source!, token);
-            if (!source.IsSuccessStatusCode)
+            using var source = request.Source is { } sourceUri ? await OpenSourceAsync(client, sourceUri, token) : null;
+            if (source is { IsSuccessStatusCode: false })
             {
                 error = $"Яндекс Диск отклонил скачивание (HTTP {(int)source.StatusCode}).";
                 return;
             }
 
-            if (source.Content.Headers.ContentLength is long length && length != request.Size)
+            await using var stream = source is null
+                ? open(request.LocalSource!)
+                : await source.Content.ReadAsStreamAsync(token);
+            var length = source is null ? stream.Length : source.Content.Headers.ContentLength;
+            if (length is long knownLength && knownLength != request.Size)
+                throw new RelayTransferException("Размер исходного файла изменился. Обновите список файлов.");
+
+            if (request.LocalDestination is { } localPath)
             {
-                error = "Размер файла на Яндекс Диске изменился. Обновите список файлов и повторите копирование.";
+                await save(localPath, stream, request.Size, token);
+                state = "completed";
                 return;
             }
 
-            await using var stream = await source.Content.ReadAsStreamAsync(token);
-            using var upload = new HttpRequestMessage(HttpMethod.Put, request.Destination)
+            var google = IsGoogleUpload(request.Destination);
+            var mail = request.Mail;
+            provider = google ? "Google Drive" : mail is null ? "Яндекс Диск" : "Облако Mail";
+            var uri = mail is null ? request.Destination! : new Uri(
+                "https://webdav.cloud.mail.ru/" + string.Join("/", mail.Path.Split('/').Select(Uri.EscapeDataString)));
+            using var upload = new HttpRequestMessage(HttpMethod.Put, uri)
             {
                 Content = new StreamContent(stream)
             };
             upload.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
             upload.Content.Headers.ContentLength = request.Size;
-            provider = "Google Drive";
+            if (mail is not null)
+            {
+                var credentials = System.Text.Encoding.UTF8.GetBytes($"{mail.Email}:{mail.Password}");
+                upload.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(credentials));
+                upload.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
+            }
             using var response = await client.SendAsync(upload, HttpCompletionOption.ResponseHeadersRead, token);
             if (!response.IsSuccessStatusCode)
             {
-                error = $"Google Drive не завершил загрузку (HTTP {(int)response.StatusCode}).";
+                error = $"{provider} не завершил загрузку (HTTP {(int)response.StatusCode}).";
                 return;
             }
-            var file = await response.Content.ReadFromJsonAsync<UploadedFile>(token);
-            if (file is null || string.IsNullOrWhiteSpace(file.Id))
+            if (google)
             {
-                error = "Ответ Google Drive не подтвердил создание файла.";
-                return;
+                var file = await response.Content.ReadFromJsonAsync<UploadedFile>(token);
+                if (file is null || string.IsNullOrWhiteSpace(file.Id))
+                    throw new RelayTransferException("Ответ Google Drive не подтвердил создание файла.");
             }
 
             state = "completed";
@@ -132,6 +173,18 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
         catch (HttpRequestException)
         {
             error = $"Сервер не смог завершить HTTP-запрос к {provider}.";
+        }
+        catch (RelayTransferException ex)
+        {
+            error = ex.Message;
+        }
+        catch (ArgumentException)
+        {
+            error = "Недопустимый путь в собственном облаке.";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            error = "Серверу отказано в доступе к файлу.";
         }
         catch (IOException)
         {
