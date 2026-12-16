@@ -119,6 +119,12 @@ public sealed class TransferRelayTests
     [InlineData("yandex", null, "google")]
     [InlineData("mail", null, "google")]
     [InlineData("mail", null, "yandex")]
+    [InlineData("local", null, "dropbox")]
+    [InlineData("yandex", null, "dropbox")]
+    [InlineData("google", null, "dropbox")]
+    [InlineData("dropbox", null)]
+    [InlineData("dropbox", null, "yandex")]
+    [InlineData("dropbox", null, "google")]
     public async Task RelayCopiesBetweenProviders(string target, long? quota, string? sourceProvider = null)
     {
         const string endpoint = "/api/v1/files/relay";
@@ -126,6 +132,8 @@ public sealed class TransferRelayTests
         const string download = "https://downloader.disk.yandex.ru/resource/file";
         const string google = "https://www.googleapis.com/upload/drive/v3/files?upload_id=test-session";
         const string yandex = "https://uploader1d.dst.yandex.net/upload-target/example";
+        const string dropboxDownload = "https://uc-test.dl.dropboxusercontent.com/cd/0/get/test/file";
+        const string dropboxUpload = "https://content.dropboxapi.com/apitul/1/test";
         byte[] bytes = [1, 2, 3];
         byte[]? sent = null;
         var directory = Directory.CreateTempSubdirectory("oblakohub-relay-");
@@ -152,6 +160,7 @@ public sealed class TransferRelayTests
                             {
                                 "mail" => "https://webdav.cloud.mail.ru/Folder%20One/source.txt",
                                 "google" => "https://www.googleapis.com/drive/v3/files/google-file?alt=media",
+                                "dropbox" => dropboxDownload,
                                 _ => download
                             };
                             Assert.Equal(expectedSource, request.RequestUri!.AbsoluteUri);
@@ -169,11 +178,12 @@ public sealed class TransferRelayTests
                             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
                         }
 
-                        Assert.Equal(HttpMethod.Put, request.Method);
+                        Assert.Equal(target == "dropbox" ? HttpMethod.Post : HttpMethod.Put, request.Method);
                         var expected = target switch
                         {
                             "google" => google,
                             "yandex" => yandex,
+                            "dropbox" => dropboxUpload,
                             _ => "https://webdav.cloud.mail.ru/Folder%20One/report.txt"
                         };
                         Assert.Equal(expected, request.RequestUri!.AbsoluteUri);
@@ -190,7 +200,7 @@ public sealed class TransferRelayTests
                         sent = await request.Content!.ReadAsByteArrayAsync(ct);
                         return new HttpResponseMessage(HttpStatusCode.Created)
                         {
-                            Content = JsonContent.Create(new { id = "uploaded-file" })
+                            Content = target == "dropbox" ? JsonContent.Create(new Dictionary<string, string> { ["content-hash"] = "test-hash" }) : JsonContent.Create(new { id = "uploaded-file" })
                         };
                     })));
             });
@@ -198,12 +208,12 @@ public sealed class TransferRelayTests
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
             var job = new
             {
-                source = sourceProvider == "yandex" || (target == "local" && sourceProvider is null) ? download : null,
+                source = sourceProvider == "dropbox" ? dropboxDownload : sourceProvider == "yandex" || (target == "local" && sourceProvider is null) ? download : null,
                 localSource = target != "local" && sourceProvider is null ? "source.txt" : null,
                 mailSource = sourceProvider == "mail" ? new { email = "mail@example.test", password = "test-password", path = "Folder One/source.txt" } : null,
                 googleSource = sourceProvider == "google" ? new { fileId = "google-file", accessToken = "google-token" } : null,
                 localDestination = target == "local" ? "destination.txt" : null,
-                destination = target == "google" ? google : target == "yandex" ? yandex : null,
+                destination = target == "google" ? google : target == "yandex" ? yandex : target == "dropbox" ? dropboxUpload : null,
                 mail = target == "mail" ? new { email = "mail@example.test", password = "test-password", path = "Folder One/report.txt" } : null,
                 size = bytes.Length
             };

@@ -23,17 +23,22 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             (request.MailSource is null ? 0 : 1) + (request.GoogleSource is null ? 0 : 1);
         if (request.LocalSource is not null)
             return remoteSources == 0 && request.LocalDestination is null &&
-                (request.Mail is null ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination)
+                (request.Mail is null ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination) || IsDropboxUpload(request.Destination)
                     : request.Destination is null && IsMailUpload(request.Mail));
 
         if (remoteSources != 1)
             return false;
 
+        if (IsDropboxDownload(request.Source))
+            return request.Mail is null && (request.LocalDestination is null
+                ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination)
+                : request.Destination is null);
+
         if (request.Source is not null)
             return IsYandexDownload(request.Source) &&
                 (request.Mail is { } mail
                     ? request.LocalDestination is null && request.Destination is null && IsMailUpload(mail)
-                    : request.LocalDestination is null ? IsGoogleUpload(request.Destination) : request.Destination is null);
+                    : request.LocalDestination is null ? IsGoogleUpload(request.Destination) || IsDropboxUpload(request.Destination) : request.Destination is null);
 
         if (request.MailSource is not null && !IsMailUpload(request.MailSource) ||
             request.GoogleSource is not null && !IsGoogleDownload(request.GoogleSource))
@@ -46,7 +51,8 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             return request.GoogleSource is not null && request.Destination is null && IsMailUpload(request.Mail);
 
         return IsYandexUpload(request.Destination) ||
-            (request.MailSource is not null && IsGoogleUpload(request.Destination));
+            (request.MailSource is not null && IsGoogleUpload(request.Destination)) ||
+            (request.GoogleSource is not null && IsDropboxUpload(request.Destination));
     }
 
     private static bool IsGoogleDownload(GoogleDownload source) =>
@@ -74,6 +80,16 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
          source.Host.EndsWith(".dst.yandex.ru", StringComparison.OrdinalIgnoreCase) ||
          source.Host.EndsWith(".disk.yandex.ru", StringComparison.OrdinalIgnoreCase) ||
          source.Host.EndsWith(".disk.yandex.com", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsDropboxDownload(Uri? uri) => IsHttps(uri) &&
+        ((uri!.Host == "dl.dropboxusercontent.com" && uri.AbsolutePath.StartsWith("/apitl/1/", StringComparison.Ordinal)) ||
+         (IsDropboxContentHost(uri.Host) && uri.AbsolutePath.StartsWith("/cd/", StringComparison.Ordinal)));
+
+    private static bool IsDropboxContentHost(string host) =>
+        host == "dl.dropboxusercontent.com" || host.EndsWith(".dl.dropboxusercontent.com", StringComparison.Ordinal);
+
+    private static bool IsDropboxUpload(Uri? uri) => IsHttps(uri) &&
+        uri!.Host == "content.dropboxapi.com" && uri.AbsolutePath.StartsWith("/apitul/1/", StringComparison.Ordinal);
 
     private static bool IsGoogleUpload(Uri? destination) =>
         IsHttps(destination) && destination!.Host == "www.googleapis.com" &&
@@ -137,6 +153,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             { MailSource: not null } => "Облако Mail",
             { GoogleSource: not null } => "Google Drive",
             { LocalSource: not null } => "Собственное облако",
+            { Source: not null } when IsDropboxDownload(request.Source) => "Dropbox",
             _ => "Яндекс Диск"
         };
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
@@ -170,9 +187,10 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
 
             var google = IsGoogleUpload(request.Destination);
             var mail = request.Mail;
-            provider = google ? "Google Drive" : mail is null ? "Яндекс Диск" : "Облако Mail";
+            var dropbox = IsDropboxUpload(request.Destination);
+            provider = dropbox ? "Dropbox" : google ? "Google Drive" : mail is null ? "Яндекс Диск" : "Облако Mail";
             var uri = mail is null ? request.Destination! : MailUri(mail);
-            using var upload = new HttpRequestMessage(HttpMethod.Put, uri)
+            using var upload = new HttpRequestMessage(dropbox ? HttpMethod.Post : HttpMethod.Put, uri)
             {
                 Content = new StreamContent(stream)
             };
@@ -188,6 +206,14 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             {
                 error = $"{provider} не завершил загрузку (HTTP {(int)response.StatusCode}).";
                 return;
+            }
+            if (dropbox)
+            {
+                using var result = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonDocument>(token);
+                if (result is null || result.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object ||
+                    !result.RootElement.TryGetProperty("content-hash", out var hash) ||
+                    hash.ValueKind != System.Text.Json.JsonValueKind.String || string.IsNullOrWhiteSpace(hash.GetString()))
+                    throw new RelayTransferException("Ответ Dropbox не подтвердил создание файла.");
             }
             if (google)
             {
@@ -275,6 +301,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
 
     private static async Task<HttpResponseMessage> OpenSourceAsync(HttpClient client, Uri uri, CancellationToken token)
     {
+        var dropbox = IsDropboxDownload(uri);
         for (var redirects = 0; ; redirects++)
         {
             var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token);
@@ -286,7 +313,9 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             if (redirects >= 3 || location is null)
                 throw new HttpRequestException("Invalid download redirect.");
             uri = new Uri(uri, location);
-            if (!IsYandexDownload(uri) && !(IsHttps(uri) && uri.Host == "mds.storage.yandex.net"))
+            var trusted = dropbox ? IsDropboxDownload(uri)
+                : IsYandexDownload(uri) || (IsHttps(uri) && uri.Host == "mds.storage.yandex.net");
+            if (!trusted)
                 throw new HttpRequestException("Untrusted download redirect.");
         }
     }
