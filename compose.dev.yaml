@@ -6,6 +6,7 @@ services:
       - "127.0.0.1:8081:8080"
     environment:
       ASPNETCORE_HTTP_PORTS: "8080"
+      OBLAKO_RELAY_NEXTCLOUD: "${OBLAKO_RELAY_NEXTCLOUD:-}"
     volumes:
       - dev-data:/data
 

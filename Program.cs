@@ -10,6 +10,7 @@ builder.Services.AddHttpClient(TransferRelay.HttpClientName, client => client.Ti
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
     .RemoveAllLoggers();
 var app = builder.Build();
+var nextcloudRelayRoot = TransferRelay.NextcloudDavRoot(builder.Configuration["OBLAKO_RELAY_NEXTCLOUD"]);
 var data = Path.GetFullPath(builder.Configuration["OBLAKO_DATA"] ?? "data");
 var files = Directory.CreateDirectory(Path.Combine(data, "files")).FullName;
 var credentialsPath = Path.Combine(data, "credentials.json");
@@ -90,10 +91,10 @@ api.AddEndpointFilter(async (context, next) =>
 
 api.MapPost("/relay", (RelayRequest request, TransferRelay relay) =>
 {
-    if (!TransferRelay.IsValid(request))
+    if (!TransferRelay.IsValid(request, nextcloudRelayRoot))
         return Results.BadRequest(new { error = "Недопустимый маршрут передачи или адрес провайдера." });
 
-    var id = relay.Start(request, OpenRelayFile, SaveRelayFileAsync);
+    var id = relay.Start(request, OpenRelayFile, SaveRelayFileAsync, nextcloudRelayRoot);
     return id is Guid started
         ? Results.Accepted(value: new { id = started })
         : Results.Conflict(new { error = "Сервер уже копирует файл. Попробуйте позже." });

@@ -36,6 +36,7 @@ public sealed class TransferRelayTests
             await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
                 builder.UseSetting("OBLAKO_DATA", directory.FullName);
+                builder.UseSetting("OBLAKO_RELAY_NEXTCLOUD", "https://nextcloud.example.test/nextcloud");
                 builder.ConfigureServices(services => services.AddHttpClient("provider-transfer")
                     .ConfigurePrimaryHttpMessageHandler(() => new Endpoint(async (request, ct) =>
                     {
@@ -125,6 +126,7 @@ public sealed class TransferRelayTests
     [InlineData("dropbox", null)]
     [InlineData("dropbox", null, "yandex")]
     [InlineData("dropbox", null, "google")]
+    [MemberData(nameof(NewRoutes))]
     public async Task RelayCopiesBetweenProviders(string target, long? quota, string? sourceProvider = null)
     {
         const string endpoint = "/api/v1/files/relay";
@@ -134,6 +136,7 @@ public sealed class TransferRelayTests
         const string yandex = "https://uploader1d.dst.yandex.net/upload-target/example";
         const string dropboxDownload = "https://uc-test.dl.dropboxusercontent.com/cd/0/get/test/file";
         const string dropboxUpload = "https://content.dropboxapi.com/apitul/1/test";
+        var basicCredentials = Convert.ToBase64String(Encoding.UTF8.GetBytes("mail@example.test:test-password"));
         byte[] bytes = [1, 2, 3];
         byte[]? sent = null;
         var directory = Directory.CreateTempSubdirectory("oblakohub-relay-");
@@ -150,6 +153,7 @@ public sealed class TransferRelayTests
             await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
             {
                 builder.UseSetting("OBLAKO_DATA", directory.FullName);
+                builder.UseSetting("OBLAKO_RELAY_NEXTCLOUD", "https://nextcloud.example.test/nextcloud");
                 builder.ConfigureServices(services => services.AddHttpClient("provider-transfer")
                     .ConfigurePrimaryHttpMessageHandler(() => new Endpoint(async (request, ct) =>
                     {
@@ -161,13 +165,14 @@ public sealed class TransferRelayTests
                                 "mail" => "https://webdav.cloud.mail.ru/Folder%20One/source.txt",
                                 "google" => "https://www.googleapis.com/drive/v3/files/google-file?alt=media",
                                 "dropbox" => dropboxDownload,
-                                _ => download
+                                _ => DavUrl(sourceProvider, true) ?? download
                             };
                             Assert.Equal(expectedSource, request.RequestUri!.AbsoluteUri);
                             Assert.Equal(sourceProvider switch
                             {
                                 "mail" => "Basic",
                                 "google" => "Bearer",
+                                _ when DavUrl(sourceProvider, true) is not null => "Basic",
                                 _ => null
                             }, request.Headers.Authorization?.Scheme);
                             if (sourceProvider == "google")
@@ -184,10 +189,10 @@ public sealed class TransferRelayTests
                             "google" => google,
                             "yandex" => yandex,
                             "dropbox" => dropboxUpload,
-                            _ => "https://webdav.cloud.mail.ru/Folder%20One/report.txt"
+                            _ => DavUrl(target, false) ?? "https://webdav.cloud.mail.ru/Folder%20One/report.txt"
                         };
                         Assert.Equal(expected, request.RequestUri!.AbsoluteUri);
-                        if (target == "mail")
+                        if (target == "mail" || DavUrl(target, false) is not null)
                         {
                             Assert.Equal("Basic", request.Headers.Authorization?.Scheme);
                             Assert.Equal("mail@example.test:test-password",
@@ -215,6 +220,8 @@ public sealed class TransferRelayTests
                 localDestination = target == "local" ? "destination.txt" : null,
                 destination = target == "google" ? google : target == "yandex" ? yandex : target == "dropbox" ? dropboxUpload : null,
                 mail = target == "mail" ? new { email = "mail@example.test", password = "test-password", path = "Folder One/report.txt" } : null,
+                davSource = DavUrl(sourceProvider, true) is { } sourceDav ? new { uri = sourceDav, basicCredentials } : null,
+                davDestination = DavUrl(target, false) is { } targetDav ? new { uri = targetDav, basicCredentials } : null,
                 size = bytes.Length
             };
             using var start = await client.PostAsJsonAsync(endpoint, job);
@@ -248,6 +255,57 @@ public sealed class TransferRelayTests
         {
             directory.Delete(recursive: true);
         }
+    }
+
+    [Fact]
+    public void NextcloudRelayRequiresTheConfiguredHttpsRootAndRejectsUnsupportedRoutes()
+    {
+        const string basic = "dXNlcjpwYXNzd29yZA==";
+        var root = TransferRelay.NextcloudDavRoot("https://cloud.example.test/nextcloud");
+        var source = new DavAccess(new Uri("https://cloud.example.test/nextcloud/remote.php/dav/files/user/file.txt"), basic);
+        var request = new RelayRequest(null, null, 3, LocalDestination: "file.txt", DavSource: source);
+
+        Assert.True(TransferRelay.IsValid(request, root));
+        Assert.False(TransferRelay.IsValid(request, null));
+        Assert.False(TransferRelay.IsValid(request with { DavSource = source with
+        {
+            Uri = new Uri("https://other.example.test/nextcloud/remote.php/dav/files/user/file.txt")
+        } }, root));
+        Assert.False(TransferRelay.IsValid(request with
+        {
+            LocalDestination = null,
+            DavDestination = new DavAccess(new Uri("https://ewebdav.pcloud.com/file.txt"), basic)
+        }, root));
+    }
+
+    public static IEnumerable<object?[]> NewRoutes()
+    {
+        foreach (var (provider, peers) in new (string, string[])[]
+        {
+            ("dropbox", ["mail"]),
+            ("koofr", ["local", "yandex", "google", "mail", "dropbox"]),
+            ("pcloud", ["local", "yandex", "google", "mail", "dropbox", "koofr"]),
+            ("nextcloud", ["local", "yandex", "google", "mail", "dropbox", "koofr"])
+        })
+        {
+            foreach (var peer in peers)
+            {
+                yield return [peer, null, provider];
+                yield return [provider, null, peer == "local" ? null : peer];
+            }
+        }
+    }
+
+    private static string? DavUrl(string? provider, bool isSource)
+    {
+        var root = provider switch
+        {
+            "koofr" => "https://app.koofr.net/dav/Koofr/",
+            "pcloud" => "https://ewebdav.pcloud.com/",
+            "nextcloud" => "https://nextcloud.example.test/nextcloud/remote.php/dav/files/user/",
+            _ => null
+        };
+        return root is null ? null : root + (isSource ? "Folder%20One/source.txt" : "destination.txt");
     }
 
     private sealed class Endpoint(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler

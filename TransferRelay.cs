@@ -2,7 +2,8 @@ using System.Net.Http.Headers;
 using Microsoft.AspNetCore.WebUtilities;
 
 internal sealed record RelayRequest(Uri? Source, Uri? Destination, long Size,
-    string? LocalSource = null, string? LocalDestination = null, MailUpload? Mail = null, MailUpload? MailSource = null, GoogleDownload? GoogleSource = null);
+    string? LocalSource = null, string? LocalDestination = null, MailUpload? Mail = null, MailUpload? MailSource = null, GoogleDownload? GoogleSource = null, DavAccess? DavSource = null, DavAccess? DavDestination = null);
+internal sealed record DavAccess(Uri Uri, string BasicCredentials);
 internal sealed record MailUpload(string Email, string Password, string Path);
 internal sealed record GoogleDownload(string FileId, string AccessToken);
 internal sealed class RelayTransferException(string message) : IOException(message);
@@ -14,45 +15,75 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Job> _jobs = new();
 
-    internal static bool IsValid(RelayRequest request)
+    internal static bool IsValid(RelayRequest request, Uri? nextcloud)
     {
-        if (request.Size < 0)
+        if (request.Size < 0 ||
+            !ExactlyOne(request.LocalSource, request.Source, request.MailSource, request.GoogleSource, request.DavSource) ||
+            !ExactlyOne(request.LocalDestination, request.Destination, request.Mail, request.DavDestination))
             return false;
 
-        var remoteSources = (request.Source is null ? 0 : 1) +
-            (request.MailSource is null ? 0 : 1) + (request.GoogleSource is null ? 0 : 1);
-        if (request.LocalSource is not null)
-            return remoteSources == 0 && request.LocalDestination is null &&
-                (request.Mail is null ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination) || IsDropboxUpload(request.Destination)
-                    : request.Destination is null && IsMailUpload(request.Mail));
+        var source = request switch
+        {
+            { LocalSource: not null } => "OwnCloud",
+            { MailSource: { } mail } when IsMailUpload(mail) => "Облако Mail",
+            { GoogleSource: { } google } when IsGoogleDownload(google) => "Google Drive",
+            { DavSource: { } dav } => DavProvider(dav, nextcloud),
+            _ when IsYandexDownload(request.Source) => "Яндекс Диск",
+            _ when IsDropboxDownload(request.Source) => "Dropbox",
+            _ => null
+        };
+        var target = request switch
+        {
+            { LocalDestination: not null } => "OwnCloud",
+            { Mail: { } mail } when IsMailUpload(mail) => "Облако Mail",
+            { DavDestination: { } dav } => DavProvider(dav, nextcloud),
+            _ when IsYandexUpload(request.Destination) => "Яндекс Диск",
+            _ when IsGoogleUpload(request.Destination) => "Google Drive",
+            _ when IsDropboxUpload(request.Destination) => "Dropbox",
+            _ => null
+        };
 
-        if (remoteSources != 1)
-            return false;
+        return source is not null && target is not null && source != target &&
+            (source, target) is not (("Nextcloud", "pCloud") or ("pCloud", "Nextcloud"));
+    }
 
-        if (IsDropboxDownload(request.Source))
-            return request.Mail is null && (request.LocalDestination is null
-                ? IsGoogleUpload(request.Destination) || IsYandexUpload(request.Destination)
-                : request.Destination is null);
+    private static bool ExactlyOne(params object?[] values) => values.Count(value => value is not null) == 1;
 
-        if (request.Source is not null)
-            return IsYandexDownload(request.Source) &&
-                (request.Mail is { } mail
-                    ? request.LocalDestination is null && request.Destination is null && IsMailUpload(mail)
-                    : request.LocalDestination is null ? IsGoogleUpload(request.Destination) || IsDropboxUpload(request.Destination) : request.Destination is null);
+    private static string? DavProvider(DavAccess access, Uri? nextcloud)
+    {
+        var uri = access.Uri;
+        if (uri is not { IsAbsoluteUri: true, UserInfo.Length: 0, Fragment.Length: 0, Query.Length: 0 } ||
+            uri.Scheme != Uri.UriSchemeHttps || uri.AbsolutePath.EndsWith('/') ||
+            string.IsNullOrEmpty(access.BasicCredentials))
+            return null;
 
-        if (request.MailSource is not null && !IsMailUpload(request.MailSource) ||
-            request.GoogleSource is not null && !IsGoogleDownload(request.GoogleSource))
-            return false;
+        var credentials = new byte[access.BasicCredentials.Length];
+        if (!Convert.TryFromBase64String(access.BasicCredentials, credentials, out var length) ||
+            credentials.AsSpan(0, length).IndexOf((byte)':') <= 0 ||
+            uri.AbsolutePath.Contains("%2f", StringComparison.OrdinalIgnoreCase) ||
+            uri.AbsolutePath.Contains("%5c", StringComparison.OrdinalIgnoreCase))
+            return null;
 
-        if (request.LocalDestination is not null)
-            return request.Destination is null && request.Mail is null;
+        if (uri.Port == 443)
+        {
+            if (uri.Host == "app.koofr.net" && uri.AbsolutePath.StartsWith("/dav/Koofr/", StringComparison.Ordinal))
+                return "Koofr";
+            if (uri.Host is "webdav.pcloud.com" or "ewebdav.pcloud.com")
+                return "pCloud";
+        }
 
-        if (request.Mail is not null)
-            return request.GoogleSource is not null && request.Destination is null && IsMailUpload(request.Mail);
+        return nextcloud is not null && uri.Authority == nextcloud.Authority &&
+            uri.AbsolutePath.StartsWith(nextcloud.AbsolutePath, StringComparison.Ordinal)
+            ? "Nextcloud" : null;
+    }
 
-        return IsYandexUpload(request.Destination) ||
-            (request.MailSource is not null && IsGoogleUpload(request.Destination)) ||
-            (request.GoogleSource is not null && IsDropboxUpload(request.Destination));
+    internal static Uri? NextcloudDavRoot(string? address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+            uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0)
+            return null;
+
+        return new Uri(new Uri(uri.AbsoluteUri.TrimEnd('/') + "/"), "remote.php/dav/files/");
     }
 
     private static bool IsGoogleDownload(GoogleDownload source) =>
@@ -101,7 +132,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
         uri.Scheme == Uri.UriSchemeHttps && uri.HostNameType == UriHostNameType.Dns;
 
     internal Guid? Start(RelayRequest request, Func<string, FileStream> open,
-        Func<string, Stream, long, CancellationToken, Task> save)
+        Func<string, Stream, long, CancellationToken, Task> save, Uri? nextcloud)
     {
         lock (_gate)
         {
@@ -118,7 +149,7 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             var idForJob = Guid.NewGuid();
             var job = new Job();
             _jobs.Add(idForJob, job);
-            _ = Task.Run(() => CopyAsync(request, job, open, save));
+            _ = Task.Run(() => CopyAsync(request, job, open, save, nextcloud));
             return idForJob;
         }
     }
@@ -144,13 +175,14 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
     }
 
     private async Task CopyAsync(RelayRequest request, Job job, Func<string, FileStream> open,
-        Func<string, Stream, long, CancellationToken, Task> save)
+        Func<string, Stream, long, CancellationToken, Task> save, Uri? nextcloud)
     {
         var state = "failed";
         string? error = null;
         var provider = request switch
         {
             { MailSource: not null } => "Облако Mail",
+            { DavSource: { } dav } => DavProvider(dav, nextcloud)!,
             { GoogleSource: not null } => "Google Drive",
             { LocalSource: not null } => "Собственное облако",
             { Source: not null } when IsDropboxDownload(request.Source) => "Dropbox",
@@ -188,8 +220,10 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             var google = IsGoogleUpload(request.Destination);
             var mail = request.Mail;
             var dropbox = IsDropboxUpload(request.Destination);
-            provider = dropbox ? "Dropbox" : google ? "Google Drive" : mail is null ? "Яндекс Диск" : "Облако Mail";
-            var uri = mail is null ? request.Destination! : MailUri(mail);
+            var dav = request.DavDestination;
+            provider = dav is not null ? DavProvider(dav, nextcloud)!
+                : dropbox ? "Dropbox" : google ? "Google Drive" : mail is null ? "Яндекс Диск" : "Облако Mail";
+            var uri = dav?.Uri ?? (mail is null ? request.Destination! : MailUri(mail));
             using var upload = new HttpRequestMessage(dropbox ? HttpMethod.Post : HttpMethod.Put, uri)
             {
                 Content = new StreamContent(stream)
@@ -199,6 +233,11 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
             if (mail is not null)
             {
                 upload.Headers.Authorization = MailAuthorization(mail);
+                upload.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
+            }
+            if (dav is not null)
+            {
+                upload.Headers.Authorization = new AuthenticationHeaderValue("Basic", dav.BasicCredentials);
                 upload.Headers.IfNoneMatch.Add(EntityTagHeaderValue.Any);
             }
             using var response = await client.SendAsync(upload, HttpCompletionOption.ResponseHeadersRead, token);
@@ -285,6 +324,11 @@ internal sealed class TransferRelay(IHttpClientFactory clients, IHostApplication
         {
             request.RequestUri = MailUri(mail);
             request.Headers.Authorization = MailAuthorization(mail);
+        }
+        else if (relay.DavSource is { } dav)
+        {
+            request.RequestUri = dav.Uri;
+            request.Headers.Authorization = new AuthenticationHeaderValue("Basic", dav.BasicCredentials);
         }
         else if (relay.GoogleSource is { } google)
         {

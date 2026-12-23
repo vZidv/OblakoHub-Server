@@ -3,6 +3,7 @@ services:
     build: .
     environment:
       ASPNETCORE_HTTP_PORTS: "8080"
+      OBLAKO_RELAY_NEXTCLOUD: "${OBLAKO_RELAY_NEXTCLOUD:-}"
     volumes:
       - cloud-data:/data
     restart: unless-stopped
